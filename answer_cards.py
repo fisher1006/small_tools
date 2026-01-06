@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-题目填充工具 Demo
+答题卡制作工具
 功能：从 PDF 提取题目，填充到模板图片中
-方案：将 PDF 页面渲染成图片，按 Problem 标题位置裁剪
+方案：将 PDF 页面渲染成图片，按题目标题位置裁剪
 """
 
 import sys
@@ -15,7 +15,7 @@ from io import BytesIO
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QFileDialog, QScrollArea, QMessageBox,
-    QGroupBox
+    QGroupBox, QLineEdit, QGridLayout, QFrame
 )
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
@@ -44,19 +44,24 @@ class FillRegion:
 class PDFParser:
     """PDF 解析器 - 将 PDF 渲染成图片并按题目裁剪"""
     
-    def __init__(self, pdf_path: str):
+    def __init__(self, pdf_path: str, problem_prefix: str = "Problem", end_prefix: str = "Solution"):
         self.doc = fitz.open(pdf_path)
         self.problems: List[Problem] = []
         self.dpi = 250  # 渲染 DPI（提高清晰度）
+        self.problem_prefix = problem_prefix.strip() if problem_prefix else ""
+        self.end_prefix = end_prefix.strip() if end_prefix else ""
     
     def parse(self) -> List[Problem]:
         """解析 PDF，提取所有题目（从所有页面）"""
         self.problems = []
         
+        if not self.problem_prefix:
+            return self.problems
+        
         for page_num in range(len(self.doc)):
             page = self.doc[page_num]
             
-            # 找出这一页的所有 Problem 标题位置
+            # 找出这一页的所有题目标题位置
             problem_positions = self._find_problem_positions(page)
             
             if not problem_positions:
@@ -66,26 +71,26 @@ class PDFParser:
             page_image = self._render_page(page)
             page_height = page_image.height
             
-            # 按 Problem 位置裁剪
+            # 按题目位置裁剪
             for i, (prob_num, y_start, y_title_end) in enumerate(problem_positions):
                 # 确定结束位置
                 if i + 1 < len(problem_positions):
                     y_end = problem_positions[i + 1][1]
                 else:
-                    # 最后一题，找 Solution 或页面底部
-                    y_end = self._find_solution_position(page, y_start)
+                    # 最后一题，找结束标记或页面底部
+                    y_end = self._find_end_position(page, y_start)
                     if y_end is None:
                         y_end = page.rect.height
                 
-                # 在当前题目区域内查找 Solution（可能在下一题之前就有）
-                solution_in_region = self._find_solution_in_region(page, y_title_end, y_end)
-                if solution_in_region is not None:
-                    y_end = solution_in_region  # 在 Solution 之前截断
+                # 在当前题目区域内查找结束标记（可能在下一题之前就有）
+                end_in_region = self._find_end_in_region(page, y_title_end, y_end)
+                if end_in_region is not None:
+                    y_end = end_in_region  # 在结束标记之前截断
                 
-                # 转换为图片坐标（从标题下方开始，移除 Problem X 标题）
+                # 转换为图片坐标（从标题下方开始，移除题目标题）
                 scale = self.dpi / 72.0
                 img_y_start = max(0, int(y_title_end * scale) + 2)  # 从标题下方开始
-                img_y_end = min(page_height, int(y_end * scale) - 5)  # 不包含 Solution，多留一点边距
+                img_y_end = min(page_height, int(y_end * scale) - 5)  # 不包含结束标记
                 
                 if img_y_end - img_y_start < 30:
                     continue
@@ -104,11 +109,12 @@ class PDFParser:
         return self.problems
     
     def _find_problem_positions(self, page) -> List[Tuple[int, float, float]]:
-        """找出页面中所有 Problem 标题的位置，返回 (题号, y_start, y_end)"""
+        """找出页面中所有题目标题的位置，返回 (题号, y_start, y_end)"""
         blocks = page.get_text('blocks')
         positions = []
         
-        pattern = re.compile(r'^Problem\s+(\d+)\s*$')
+        # 动态构建正则：前缀 + 空格 + 数字
+        pattern = re.compile(rf'^{re.escape(self.problem_prefix)}\s*(\d+)\s*$')
         
         for block in blocks:
             text = block[4].strip() if len(block) > 4 else ''
@@ -123,30 +129,35 @@ class PDFParser:
         positions.sort(key=lambda x: x[1])
         return positions
     
-    def _find_solution_position(self, page, after_y: float) -> Optional[float]:
-        """找出指定位置之后的第一个 Solution 位置"""
+    def _find_end_position(self, page, after_y: float) -> Optional[float]:
+        """找出指定位置之后的第一个结束标记位置"""
+        if not self.end_prefix:
+            return None
+            
         blocks = page.get_text('blocks')
-        solutions = []
+        positions = []
         
         for block in blocks:
             text = block[4].strip() if len(block) > 4 else ''
             y = block[1]
-            # 匹配 "Solution" 开头的文本（可能有后续内容）
-            if text.startswith('Solution') and y > after_y + 20:
-                solutions.append(y)
+            if text.startswith(self.end_prefix) and y > after_y + 20:
+                positions.append(y)
         
-        if solutions:
-            return min(solutions)  # 返回最近的 Solution
+        if positions:
+            return min(positions)
         return None
     
-    def _find_solution_in_region(self, page, y_start: float, y_end: float) -> Optional[float]:
-        """在指定区域内查找 Solution 的位置"""
+    def _find_end_in_region(self, page, y_start: float, y_end: float) -> Optional[float]:
+        """在指定区域内查找结束标记的位置"""
+        if not self.end_prefix:
+            return None
+            
         blocks = page.get_text('blocks')
         
         for block in blocks:
             text = block[4].strip() if len(block) > 4 else ''
             y = block[1]
-            if text.startswith('Solution') and y_start < y < y_end:
+            if text.startswith(self.end_prefix) and y_start < y < y_end:
                 return y
         return None
     
@@ -294,8 +305,8 @@ class MainWindow(QMainWindow):
     
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("教具答题卡制作")
-        self.setGeometry(100, 100, 1200, 850)
+        self.setWindowTitle("答题卡制作工具")
+        self.setGeometry(100, 100, 1200, 900)
         
         self.pdf_path = None
         self.template_path = None
@@ -309,59 +320,90 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
+        layout.setSpacing(8)
+        layout.setContentsMargins(10, 10, 10, 10)
         
-        # 文件选择区
-        file_group = QGroupBox("文件选择")
-        file_layout = QVBoxLayout(file_group)
+        # 配置区（紧凑网格布局）
+        config_group = QGroupBox("配置")
+        config_grid = QGridLayout(config_group)
+        config_grid.setSpacing(8)
+        config_grid.setContentsMargins(12, 12, 12, 12)
         
-        # PDF 选择
-        pdf_row = QHBoxLayout()
-        pdf_row.addWidget(QLabel("PDF 文件:"))
+        # 第一行：PDF 文件 | 模板文件
+        config_grid.addWidget(QLabel("PDF 文件:"), 0, 0)
         self.pdf_label = QLabel("未选择")
         self.pdf_label.setStyleSheet("color: gray;")
-        pdf_row.addWidget(self.pdf_label, 1)
-        pdf_btn = QPushButton("选择 PDF")
+        config_grid.addWidget(self.pdf_label, 0, 1)
+        pdf_btn = QPushButton("选择")
+        pdf_btn.setFixedWidth(60)
         pdf_btn.clicked.connect(self._select_pdf)
-        pdf_row.addWidget(pdf_btn)
-        file_layout.addLayout(pdf_row)
+        config_grid.addWidget(pdf_btn, 0, 2)
         
-        # 模板选择
-        tpl_row = QHBoxLayout()
-        tpl_row.addWidget(QLabel("模板文件:"))
+        config_grid.addWidget(QLabel("模板文件:"), 0, 4)
         self.template_label = QLabel("未选择")
         self.template_label.setStyleSheet("color: gray;")
-        tpl_row.addWidget(self.template_label, 1)
-        tpl_btn = QPushButton("选择模板")
+        config_grid.addWidget(self.template_label, 0, 5)
+        tpl_btn = QPushButton("选择")
+        tpl_btn.setFixedWidth(60)
         tpl_btn.clicked.connect(self._select_template)
-        tpl_row.addWidget(tpl_btn)
-        file_layout.addLayout(tpl_row)
+        config_grid.addWidget(tpl_btn, 0, 6)
         
-        layout.addWidget(file_group)
+        # 分隔
+        config_grid.setColumnMinimumWidth(3, 30)
         
-        # 操作按钮
+        # 第二行：题目前缀 | 结束前缀 | 输出前缀
+        config_grid.addWidget(QLabel("题目前缀:"), 1, 0)
+        self.problem_prefix_input = QLineEdit("Problem")
+        self.problem_prefix_input.setMaximumWidth(150)
+        self.problem_prefix_input.setToolTip("题目标题前缀，如 Problem 1")
+        config_grid.addWidget(self.problem_prefix_input, 1, 1, 1, 2)
+        
+        config_grid.addWidget(QLabel("结束前缀:"), 1, 4)
+        self.end_prefix_input = QLineEdit("Solution")
+        self.end_prefix_input.setMaximumWidth(150)
+        self.end_prefix_input.setToolTip("结束标记前缀，留空不使用")
+        config_grid.addWidget(self.end_prefix_input, 1, 5, 1, 2)
+        
+        config_grid.addWidget(QLabel("输出前缀:"), 1, 8)
+        self.output_prefix_input = QLineEdit("output")
+        self.output_prefix_input.setMaximumWidth(150)
+        self.output_prefix_input.setToolTip("输出文件名格式: 前缀_1.png")
+        config_grid.addWidget(self.output_prefix_input, 1, 9)
+        
+        # 设置列拉伸
+        config_grid.setColumnStretch(1, 1)
+        config_grid.setColumnStretch(5, 1)
+        config_grid.setColumnStretch(9, 1)
+        
+        layout.addWidget(config_group)
+        
+        # 操作按钮行
         btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(10)
+        
         self.gen_btn = QPushButton("生成预览")
         self.gen_btn.clicked.connect(self._generate)
-        self.gen_btn.setStyleSheet("font-weight: bold; padding: 8px 20px;")
+        self.gen_btn.setStyleSheet("font-weight: bold; padding: 6px 16px;")
         btn_layout.addWidget(self.gen_btn)
         
         self.save_btn = QPushButton("保存结果")
         self.save_btn.clicked.connect(self._save)
         self.save_btn.setEnabled(False)
+        self.save_btn.setStyleSheet("padding: 6px 16px;")
         btn_layout.addWidget(self.save_btn)
         
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: green;")
+        self.status_label.setStyleSheet("color: green; margin-left: 10px;")
         btn_layout.addWidget(self.status_label, 1)
         
-        # 翻页按钮
         self.prev_btn = QPushButton("◀ 上一页")
         self.prev_btn.clicked.connect(self._prev_page)
         self.prev_btn.setEnabled(False)
         btn_layout.addWidget(self.prev_btn)
         
         self.page_label = QLabel("")
-        self.page_label.setStyleSheet("font-weight: bold;")
+        self.page_label.setStyleSheet("font-weight: bold; min-width: 80px;")
+        self.page_label.setAlignment(Qt.AlignCenter)
         btn_layout.addWidget(self.page_label)
         
         self.next_btn = QPushButton("下一页 ▶")
@@ -374,6 +416,7 @@ class MainWindow(QMainWindow):
         # 预览区
         preview_group = QGroupBox("预览")
         preview_layout = QVBoxLayout(preview_group)
+        preview_layout.setContentsMargins(5, 5, 5, 5)
         
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -414,18 +457,26 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "错误", "请先选择模板文件")
             return
         
+        problem_prefix = self.problem_prefix_input.text().strip()
+        if not problem_prefix:
+            QMessageBox.warning(self, "错误", "请输入题目前缀")
+            return
+        
+        end_prefix = self.end_prefix_input.text().strip()
+        
         try:
             self.status_label.setText("正在解析 PDF...")
             self.status_label.setStyleSheet("color: blue;")
             QApplication.processEvents()
             
             # 解析 PDF
-            parser = PDFParser(self.pdf_path)
+            parser = PDFParser(self.pdf_path, problem_prefix, end_prefix)
             self.problems = parser.parse()
             parser.close()
             
             if not self.problems:
-                QMessageBox.warning(self, "警告", "未能从 PDF 中提取到题目\n请确保 PDF 中包含 'Problem X' 格式的标题")
+                QMessageBox.warning(self, "警告", 
+                    f"未能从 PDF 中提取到题目\n请确保 PDF 中包含 '{problem_prefix} X' 格式的标题")
                 return
             
             self.status_label.setText(f"找到 {len(self.problems)} 道题目，正在渲染...")
@@ -490,9 +541,11 @@ class MainWindow(QMainWindow):
         if not save_dir:
             return
         
+        output_prefix = self.output_prefix_input.text().strip() or "output"
+        
         try:
             for i, img in enumerate(self.result_images):
-                path = os.path.join(save_dir, f"output_{i+1}.png")
+                path = os.path.join(save_dir, f"{output_prefix}_{i+1}.png")
                 img.save(path, quality=95)
             
             QMessageBox.information(self, "成功", 
