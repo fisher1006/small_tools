@@ -29,6 +29,16 @@ class Problem:
     """一道题目"""
     number: int
     image: Image.Image  # 题目的图片
+    is_partial: bool = False  # 是否为跨页的部分内容
+
+
+@dataclass
+class ProblemFragment:
+    """题目片段（用于跨页处理）"""
+    number: int
+    page_num: int
+    y_start: float  # 内容开始位置（标题下方）
+    y_end: float    # 内容结束位置
 
 
 @dataclass
@@ -42,7 +52,7 @@ class FillRegion:
 
 
 class PDFParser:
-    """PDF 解析器 - 将 PDF 渲染成图片并按题目裁剪"""
+    """PDF 解析器 - 将 PDF 渲染成图片并按题目裁剪，支持跨页"""
     
     def __init__(self, pdf_path: str, problem_prefix: str = "Problem", end_prefix: str = "Solution"):
         self.doc = fitz.open(pdf_path)
@@ -50,63 +60,215 @@ class PDFParser:
         self.dpi = 250  # 渲染 DPI（提高清晰度）
         self.problem_prefix = problem_prefix.strip() if problem_prefix else ""
         self.end_prefix = end_prefix.strip() if end_prefix else ""
+        self._page_images = {}  # 缓存渲染的页面图片
     
     def parse(self) -> List[Problem]:
-        """解析 PDF，提取所有题目（从所有页面）"""
+        """解析 PDF，提取所有题目（支持跨页）"""
         self.problems = []
         
         if not self.problem_prefix:
             return self.problems
         
+        # 第一步：收集所有题目标题位置
+        all_problem_positions = []  # [(page_num, prob_num, y_title_start, y_title_end), ...]
+        all_end_positions = []      # [(page_num, y), ...]
+        
         for page_num in range(len(self.doc)):
             page = self.doc[page_num]
             
-            # 找出这一页的所有题目标题位置
-            problem_positions = self._find_problem_positions(page)
+            # 找题目标题
+            positions = self._find_problem_positions(page)
+            for prob_num, y_start, y_end in positions:
+                all_problem_positions.append((page_num, prob_num, y_start, y_end))
             
-            if not problem_positions:
-                continue
+            # 找结束标记
+            if self.end_prefix:
+                end_positions = self._find_all_end_positions(page)
+                for y in end_positions:
+                    all_end_positions.append((page_num, y))
+        
+        if not all_problem_positions:
+            return self.problems
+        
+        # 按页码和 y 坐标排序
+        all_problem_positions.sort(key=lambda x: (x[0], x[2]))
+        all_end_positions.sort(key=lambda x: (x[0], x[1]))
+        
+        # 第二步：确定每道题的内容范围（可能跨页）
+        for i, (page_num, prob_num, y_title_start, y_title_end) in enumerate(all_problem_positions):
+            page = self.doc[page_num]
+            page_height = page.rect.height
             
-            # 将页面渲染成图片
-            page_image = self._render_page(page)
-            page_height = page_image.height
+            # 内容从标题下方开始（不包含标题）
+            content_start_page = page_num
+            content_start_y = y_title_end  # 从标题底部开始，不包含 "Problem X"
             
-            # 按题目位置裁剪
-            for i, (prob_num, y_start, y_title_end) in enumerate(problem_positions):
-                # 确定结束位置
-                if i + 1 < len(problem_positions):
-                    y_end = problem_positions[i + 1][1]
-                else:
-                    # 最后一题，找结束标记或页面底部
-                    y_end = self._find_end_position(page, y_start)
-                    if y_end is None:
-                        y_end = page.rect.height
-                
-                # 在当前题目区域内查找结束标记（可能在下一题之前就有）
-                end_in_region = self._find_end_in_region(page, y_title_end, y_end)
-                if end_in_region is not None:
-                    y_end = end_in_region  # 在结束标记之前截断
-                
-                # 转换为图片坐标（从标题下方开始，移除题目标题）
-                scale = self.dpi / 72.0
-                img_y_start = max(0, int(y_title_end * scale) + 2)  # 从标题下方开始
-                img_y_end = min(page_height, int(y_end * scale) - 5)  # 不包含结束标记
-                
-                if img_y_end - img_y_start < 30:
-                    continue
-                
-                # 裁剪题目区域
-                problem_img = page_image.crop((0, img_y_start, page_image.width, img_y_end))
-                
-                # 裁剪左右空白和底部空白
-                problem_img = self._trim_image(problem_img)
-                
-                if problem_img.height > 20:  # 确保有内容
-                    self.problems.append(Problem(number=prob_num, image=problem_img))
+            # 默认结束位置为当前页底部
+            content_end_page = page_num
+            content_end_y = page_height
+            
+            # 查找下一个题目的位置（作为默认结束边界）
+            if i + 1 < len(all_problem_positions):
+                next_page, next_prob, next_y_start, _ = all_problem_positions[i + 1]
+                content_end_page = next_page
+                content_end_y = next_y_start
+            else:
+                # 最后一题，结束于最后一页底部
+                content_end_page = len(self.doc) - 1
+                content_end_y = self.doc[content_end_page].rect.height
+            
+            # 查找结束标记（在内容范围内，优先于下一题）
+            for end_page, end_y in all_end_positions:
+                # 结束标记必须在当前题目之后
+                if end_page > content_start_page or (end_page == content_start_page and end_y > y_title_end + 10):
+                    # 且在下一题之前
+                    if end_page < content_end_page or (end_page == content_end_page and end_y < content_end_y):
+                        content_end_page = end_page
+                        content_end_y = end_y
+                        break
+            
+            # 第三步：提取题目图片（可能需要合并多页）
+            problem_img = self._extract_problem_image(
+                content_start_page, content_start_y,
+                content_end_page, content_end_y
+            )
+            
+            if problem_img and problem_img.height > 20:
+                self.problems.append(Problem(number=prob_num, image=problem_img))
         
         # 按题号排序
         self.problems.sort(key=lambda p: p.number)
         return self.problems
+    
+    def _extract_problem_image(self, start_page: int, start_y: float, 
+                                end_page: int, end_y: float) -> Optional[Image.Image]:
+        """
+        提取题目图片，支持跨页合并
+        
+        核心逻辑：
+        1. 从 start_y 开始裁剪到 end_y（可能跨多页）
+        2. 将整个范围按内容分段（遇到空白行就分段）
+        3. 每个片段去除上下空白
+        4. 垂直拼接所有非空片段
+        """
+        scale = self.dpi / 72.0
+        
+        # 第一步：收集所有页面的原始裁剪区域
+        raw_strips = []  # 存储每页裁剪出的原始条带
+        
+        for page_num in range(start_page, end_page + 1):
+            page_image = self._get_page_image(page_num)
+            page_height = page_image.height
+            
+            # 确定本页的裁剪范围
+            if page_num == start_page:
+                img_y_start = max(0, int(start_y * scale))
+            else:
+                img_y_start = 0  # 非起始页从顶部开始
+            
+            if page_num == end_page:
+                img_y_end = min(page_height, int(end_y * scale))
+            else:
+                img_y_end = page_height  # 非结束页取到底
+            
+            if img_y_end - img_y_start < 10:
+                continue
+            
+            # 裁剪本页的条带
+            strip = page_image.crop((0, img_y_start, page_image.width, img_y_end))
+            raw_strips.append(strip)
+        
+        if not raw_strips:
+            return None
+        
+        # 第二步：将所有条带先拼接成一个大图
+        if len(raw_strips) == 1:
+            full_image = raw_strips[0]
+        else:
+            total_height = sum(s.height for s in raw_strips)
+            max_width = max(s.width for s in raw_strips)
+            full_image = Image.new("RGB", (max_width, total_height), (255, 255, 255))
+            y_offset = 0
+            for strip in raw_strips:
+                full_image.paste(strip, (0, y_offset))
+                y_offset += strip.height
+        
+        # 第三步：去除上下空白（不在中间分段，保持内容完整）
+        result = self._trim_image_vertical(full_image)
+        
+        if result is None or result.height < 20:
+            return None
+        
+        # 最后裁剪左右空白
+        result = self._trim_image_sides(result)
+        return result
+    
+    def _trim_image_vertical(self, img: Image.Image, threshold: int = 250) -> Optional[Image.Image]:
+        """
+        去除图片上下的空白区域，保留中间所有内容
+        
+        Args:
+            img: 输入图片
+            threshold: 判断像素是否为空白的阈值
+        
+        Returns:
+            去除上下空白后的图片
+        """
+        width, height = img.size
+        sample_step = max(1, width // 100)
+        
+        # 找顶部第一行有内容的位置
+        top = 0
+        for y in range(height):
+            has_content = False
+            for x in range(0, width, sample_step):
+                pixel = img.getpixel((x, y))
+                if any(c < threshold for c in pixel[:3]):
+                    has_content = True
+                    break
+            if has_content:
+                top = max(0, y - 5)  # 留一点边距
+                break
+        
+        # 找底部最后一行有内容的位置
+        bottom = height
+        for y in range(height - 1, -1, -1):
+            has_content = False
+            for x in range(0, width, sample_step):
+                pixel = img.getpixel((x, y))
+                if any(c < threshold for c in pixel[:3]):
+                    has_content = True
+                    break
+            if has_content:
+                bottom = min(height, y + 5)  # 留一点边距
+                break
+        
+        if bottom <= top:
+            return None
+        
+        return img.crop((0, top, width, bottom))
+    
+    def _get_page_image(self, page_num: int) -> Image.Image:
+        """获取页面图片（带缓存）"""
+        if page_num not in self._page_images:
+            page = self.doc[page_num]
+            self._page_images[page_num] = self._render_page(page)
+        return self._page_images[page_num]
+    
+    def _find_all_end_positions(self, page) -> List[float]:
+        """找出页面中所有结束标记的 y 坐标"""
+        if not self.end_prefix:
+            return []
+        
+        blocks = page.get_text('blocks')
+        positions = []
+        
+        for block in blocks:
+            text = block[4].strip() if len(block) > 4 else ''
+            if text.startswith(self.end_prefix):
+                positions.append(block[1])
+        
+        return sorted(positions)
     
     def _find_problem_positions(self, page) -> List[Tuple[int, float, float]]:
         """找出页面中所有题目标题的位置，返回 (题号, y_start, y_end)"""
@@ -129,38 +291,6 @@ class PDFParser:
         positions.sort(key=lambda x: x[1])
         return positions
     
-    def _find_end_position(self, page, after_y: float) -> Optional[float]:
-        """找出指定位置之后的第一个结束标记位置"""
-        if not self.end_prefix:
-            return None
-            
-        blocks = page.get_text('blocks')
-        positions = []
-        
-        for block in blocks:
-            text = block[4].strip() if len(block) > 4 else ''
-            y = block[1]
-            if text.startswith(self.end_prefix) and y > after_y + 20:
-                positions.append(y)
-        
-        if positions:
-            return min(positions)
-        return None
-    
-    def _find_end_in_region(self, page, y_start: float, y_end: float) -> Optional[float]:
-        """在指定区域内查找结束标记的位置"""
-        if not self.end_prefix:
-            return None
-            
-        blocks = page.get_text('blocks')
-        
-        for block in blocks:
-            text = block[4].strip() if len(block) > 4 else ''
-            y = block[1]
-            if text.startswith(self.end_prefix) and y_start < y < y_end:
-                return y
-        return None
-    
     def _render_page(self, page) -> Image.Image:
         """将 PDF 页面渲染成图片"""
         mat = fitz.Matrix(self.dpi / 72.0, self.dpi / 72.0)
@@ -169,8 +299,8 @@ class PDFParser:
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         return img
     
-    def _trim_image(self, img: Image.Image, threshold: int = 250) -> Image.Image:
-        """裁剪图片的空白边缘（左右和底部）"""
+    def _trim_image_sides(self, img: Image.Image, threshold: int = 250) -> Image.Image:
+        """只裁剪图片的左右空白边缘，保留底部内容"""
         width, height = img.size
         
         # 找左边界
@@ -199,21 +329,8 @@ class PDFParser:
                 right = min(width, x + 10)
                 break
         
-        # 找底部边界（移除底部空白和 Solution 残留）
-        bottom = height
-        for y in range(height - 1, -1, -1):
-            has_content = False
-            for x in range(0, width, 10):
-                pixel = img.getpixel((x, y))
-                if any(c < threshold for c in pixel[:3]):
-                    has_content = True
-                    break
-            if has_content:
-                bottom = min(height, y + 10)
-                break
-        
-        if right > left and bottom > 10:
-            return img.crop((left, 0, right, bottom))
+        if right > left:
+            return img.crop((left, 0, right, height))
         return img
     
     def close(self):
